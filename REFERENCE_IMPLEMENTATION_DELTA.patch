@@ -1,0 +1,168 @@
+--- a/app.js
++++ b/app.js
+@@ -128,6 +128,7 @@
+ const customerNetworkStory = document.getElementById("customer-network-story");
+ const customerNetworkStoryTitle = document.getElementById("customer-network-story-title");
+ const customerNetworkStoryText = document.getElementById("customer-network-story-text");
++let lastValidCellLoadDashboardSnapshot = null;
+ const capacityAllocationSummary = document.getElementById("capacity-allocation-summary");
+ const capacityAllocationState = document.getElementById("capacity-allocation-state");
+ const capacityAllocationRows = document.getElementById("capacity-allocation-rows");
+@@ -1045,6 +1046,15 @@
+     },
+     getLoad() { return networkLoad; },
+     isBOSActive() { return networkManager.bosPriorityActive; },
++    isReadyForMissionStart() {
++      const baseLoad = Number(networkPlan.baseLoad) || networkManager.baseLoad;
++      return networkManager.validatedMissionActive !== true &&
++        networkManager.validatedMissionResetting !== true &&
++        networkManager.manualLoadActive !== true &&
++        networkManager.missionLoadActive !== true &&
++        networkManager.bosPriorityActive !== true &&
++        Math.abs(networkLoad - baseLoad) <= 4;
++    },
+     isCapacityPrioritySettled() {
+       if (!validatedAutomaticBOSPriority || !validatedCellCapacity) return false;
+       const activeCells = validatedAutomaticBOSPriority.getAllCellStates().filter((cell) => cell.active);
+@@ -1421,8 +1431,12 @@
+   if (!validatedCellLoad || typeof validatedCellLoad.getDashboardSnapshot !== "function" ||
+       typeof validatedCellLoad.getSafetyStatus !== "function") return null;
+   const safety = validatedCellLoad.getSafetyStatus();
+-  if (!safety || safety.status !== "PASSED") return null;
+-  return validatedCellLoad.getDashboardSnapshot();
++  // Build 013M.11: recoverable association/cell-load warnings must not blank the
++  // customer dashboard. Only a fatal cell-load condition invalidates the live snapshot.
++  if (!safety || safety.fatal === true) return null;
++  const snapshot = validatedCellLoad.getDashboardSnapshot();
++  if (snapshot && Array.isArray(snapshot.rows)) lastValidCellLoadDashboardSnapshot = snapshot;
++  return snapshot;
+ }
+ 
+ function getValidatedCellCapacitySnapshot() {
+@@ -1445,13 +1459,21 @@
+ 
+ function renderCellLoadDashboard(snapshot) {
+   if (!cellLoadSection || !cellLoadRows || !criticalCellValue) return;
+-  if (!snapshot || !Array.isArray(snapshot.rows)) {
+-    cellLoadSection.hidden = true;
++  const liveSnapshotValid = !!(snapshot && Array.isArray(snapshot.rows));
++  if (liveSnapshotValid) lastValidCellLoadDashboardSnapshot = snapshot;
++  const effectiveSnapshot = liveSnapshotValid ? snapshot : lastValidCellLoadDashboardSnapshot;
++
++  // Build 013M.11: the customer-facing network card is a persistent dashboard
++  // surface. A transient/recoverable telemetry warning must never remove it.
++  cellLoadSection.hidden = false;
++  cellLoadSection.dataset.snapshotState = liveSnapshotValid ? "live" : "stale";
++  if (!effectiveSnapshot || !Array.isArray(effectiveSnapshot.rows)) {
++    criticalCellValue.textContent = "Netzdaten werden geprüft";
+     return;
+   }
+-  cellLoadSection.hidden = false;
++
+   cellLoadRows.innerHTML = "";
+-  snapshot.rows.forEach((cell) => {
++  effectiveSnapshot.rows.forEach((cell) => {
+     const severity = String(cell.severity || cell.status || "FAILED").toLowerCase();
+     const row = document.createElement("div");
+     row.className = `cell-load-row severity-${severity}`;
+@@ -1501,11 +1523,14 @@
+     row.appendChild(metrics);
+     cellLoadRows.appendChild(row);
+   });
+-  criticalCellValue.textContent = snapshot.criticalCellLabel || "Nicht verfügbar";
++  criticalCellValue.textContent = effectiveSnapshot.criticalCellLabel || "Nicht verfügbar";
+ }
+ 
+ function renderCustomerNetworkSummary(snapshot, communicationSnapshot) {
+-  const rows = snapshot && Array.isArray(snapshot.rows) ? snapshot.rows : [];
++  const effectiveSnapshot = snapshot && Array.isArray(snapshot.rows)
++    ? snapshot
++    : lastValidCellLoadDashboardSnapshot;
++  const rows = effectiveSnapshot && Array.isArray(effectiveSnapshot.rows) ? effectiveSnapshot.rows : [];
+   const validRows = rows.filter((cell) => cell && Number.isFinite(Number(cell.currentLoad)) && cell.towerId);
+   const maxCell = validRows.reduce((best, cell) => {
+     if (!best) return cell;
+--- a/city-mission-002-controller.js
++++ b/city-mission-002-controller.js
+@@ -148,6 +148,18 @@
+       return result && result.status ? result.status : "FAILED";
+     }
+ 
++    function runtimeSafety(runtime) {
++      if (!runtime || typeof runtime.getSafetyStatus !== "function") return null;
++      return runtime.getSafetyStatus();
++    }
++
++    function runtimeUsable(runtime, allowRecoverableWarning) {
++      var result = runtimeSafety(runtime);
++      if (!result) return false;
++      if (result.status === "PASSED") return true;
++      return allowRecoverableWarning === true && result.fatal !== true;
++    }
++
+     function getDefinition() {
+       return statesById[state] || statesById.READY || {};
+     }
+@@ -176,15 +188,27 @@
+         missionConflictErrors: 0,
+         automaticActionErrors: 0,
+         resetLeakErrors: 0,
++        recoverableWarnings: 0,
+         status: "PASSED",
+-        errors: []
++        errors: [],
++        warnings: []
+       };
+-      if (runtimeStatus(sceneRuntime) !== "PASSED" || runtimeStatus(arenaEventRuntime) !== "PASSED" ||
+-          runtimeStatus(ambulanceRuntime) !== "PASSED" || runtimeStatus(networkAdapter) !== "PASSED" ||
+-          runtimeStatus(cellLoadRuntime) !== "PASSED" || runtimeStatus(capacityRuntime) !== "PASSED") {
++      if (!runtimeUsable(sceneRuntime, false) || !runtimeUsable(arenaEventRuntime, false) ||
++          !runtimeUsable(ambulanceRuntime, false) || !runtimeUsable(networkAdapter, false) ||
++          !runtimeUsable(cellLoadRuntime, true) || !runtimeUsable(capacityRuntime, true)) {
+         safety.dependencyErrors += 1;
+         safety.errors.push("One or more Mission 002 dependencies are unsafe.");
+       }
++      [
++        { name: "Cell-load", runtime: cellLoadRuntime },
++        { name: "Capacity", runtime: capacityRuntime }
++      ].forEach(function (entry) {
++        var dependencySafety = runtimeSafety(entry.runtime);
++        if (dependencySafety && dependencySafety.status !== "PASSED" && dependencySafety.fatal !== true) {
++          safety.recoverableWarnings += 1;
++          safety.warnings.push(entry.name + " runtime reported a recoverable warning.");
++        }
++      });
+       if (state !== "READY" && state !== "FAILED" && mission001Runtime.getState() !== "READY") {
+         safety.missionConflictErrors += 1;
+         safety.errors.push("Mission 001 changed state during Mission 002.");
+@@ -248,11 +272,14 @@
+     }
+ 
+     function canStart() {
++      var networkReady = typeof networkAdapter.isReadyForMissionStart === "function"
++        ? networkAdapter.isReadyForMissionStart() === true
++        : (networkAdapter.isBOSActive() !== true &&
++          Math.abs(networkAdapter.getLoad() - finite(plan.network.baseLoad, 38)) <= 4);
+       return !disposed && state === "READY" && selectedRegistryMission() === "MISSION_002" &&
+         !activeRegistryMission() && mission001Runtime.getState() === "READY" &&
+         ambulanceRuntime.getState() === "AT_STATION" && !ambulanceFoundationRuntime.isActive() &&
+-        !arenaEventRuntime.isActive() && networkAdapter.isBOSActive() !== true &&
+-        Math.abs(networkAdapter.getLoad() - finite(plan.network.baseLoad, 38)) <= 4 &&
++        !arenaEventRuntime.isActive() && networkReady &&
+         getSafetyStatus().status === "PASSED";
+     }
+ 
+--- a/city-mission-004-controller.js
++++ b/city-mission-004-controller.js
+@@ -252,7 +252,10 @@
+         if (completionSettlementStarted) {
+           completionSettlementElapsed += Math.max(0, Math.min(finite(delta, 0), 0.1));
+           var readyLoad = finite(sequence.resetRequiresNetworkLoadAtOrBelow, 55);
+-          if (network.getLoad() <= readyLoad + 1e-9 && allCellLoadsAtOrBelow(readyLoad) && noPriorityActive()) {
++          var sharedNetworkReady = typeof network.isReadyForMissionStart === "function"
++            ? network.isReadyForMissionStart() === true
++            : network.getLoad() <= finite((plan.network || {}).baseLoad, 38) + 4;
++          if (sharedNetworkReady && allCellLoadsAtOrBelow(readyLoad) && noPriorityActive()) {
+             if (!response.reset()) { fail("Mission 004 response reset failed before READY."); return; }
+             if (!scene.reset()) { fail("Mission 004 scene reset failed before READY."); return; }
+             finishIssued = false;
